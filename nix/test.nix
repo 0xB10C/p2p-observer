@@ -138,7 +138,7 @@ pkgs.testers.runNixOSTest {
                 name = "p2p-observer";
                 options = {
                   path = dashboards;
-                  # The dashboards sit in sub-directories (`playlist/`).
+                  # The dashboards sit in sub-directories (`playlist/`, `overview/`).
                   foldersFromFilesStructure = true;
                 };
               }

@@ -4,12 +4,17 @@
 //! cargo test -p metrics --test dashboards -- --nocapture
 //! ```
 //!
-//! Every dashboard is one for a playlist: a single panel, a description, the
-//! playlist tag, UTC, and the one datasource uid the readme documents. The
-//! description is a dashboard link with the `doc` icon and `#` as its URL,
-//! which Grafana shows at the top of the dashboard and which goes nowhere
-//! when clicked; its title is the text. The same convention as
-//! peer-observer's dashboards.
+//! Every dashboard has a description, a uid of its own, UTC, and the one
+//! datasource uid the readme documents. The description is a dashboard link
+//! with the `doc` icon and `#` as its URL, which Grafana shows at the top of
+//! the dashboard and which goes nowhere when clicked; its title is the text.
+//! The same convention as peer-observer's dashboards.
+//!
+//! The ones in `playlist/` are for a playlist: a single panel and the
+//! playlist tag. The ones in `overview/` are pages to stand in front of:
+//! many panels, filtered by a `network` variable, each free to link to the
+//! playlist dashboard that goes into its question -- and kept out of the
+//! playlist, which is one panel to a screen.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -72,8 +77,64 @@ fn datasource_uids(value: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// Which rules a dashboard is held to, from the directory it is in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Playlist,
+    Overview,
+}
+
+fn kind_of(name: &str) -> Option<Kind> {
+    match name.split('/').next() {
+        Some("playlist") => Some(Kind::Playlist),
+        Some("overview") => Some(Kind::Overview),
+        _ => None,
+    }
+}
+
+/// Every PromQL expression in the dashboard.
+fn expressions(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(expr) = map.get("expr").and_then(Value::as_str) {
+                out.push(expr.to_owned());
+            }
+            map.values().for_each(|v| expressions(v, out));
+        }
+        Value::Array(items) => items.iter().for_each(|v| expressions(v, out)),
+        _ => {}
+    }
+}
+
+/// The uid every panel link to another dashboard, `/d/<uid>`, points at.
+fn linked_uids(dashboard: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for panel in dashboard
+        .get("panels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for link in panel
+            .get("links")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(uid) = link
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(|url| url.strip_prefix("/d/"))
+            {
+                out.push(uid.to_owned());
+            }
+        }
+    }
+    out
+}
+
 /// What is wrong with a dashboard; empty when nothing.
-fn problems(dashboard: &Value) -> Vec<String> {
+fn problems(dashboard: &Value, kind: Kind) -> Vec<String> {
     let mut problems = Vec::new();
     if description(dashboard).is_none() {
         problems.push("no description link".to_owned());
@@ -83,12 +144,49 @@ fn problems(dashboard: &Value) -> Vec<String> {
         .and_then(Value::as_array)
         .map(Vec::len)
         .unwrap_or(0);
-    if panels != 1 {
-        problems.push(format!("{panels} panels, a playlist dashboard has one"));
-    }
     let tags = dashboard.get("tags").and_then(Value::as_array);
-    if !tags.is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some(PLAYLIST_TAG))) {
-        problems.push(format!("missing the {PLAYLIST_TAG} tag"));
+    let in_playlist =
+        tags.is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some(PLAYLIST_TAG)));
+    match kind {
+        Kind::Playlist => {
+            if panels != 1 {
+                problems.push(format!("{panels} panels, a playlist dashboard has one"));
+            }
+            if !in_playlist {
+                problems.push(format!("missing the {PLAYLIST_TAG} tag"));
+            }
+        }
+        Kind::Overview => {
+            if panels < 2 {
+                problems.push(format!("{panels} panels, an overview has several"));
+            }
+            if in_playlist {
+                problems.push(format!(
+                    "has the {PLAYLIST_TAG} tag, which puts it in the playlist"
+                ));
+            }
+            let has_variable = dashboard
+                .pointer("/templating/list")
+                .and_then(Value::as_array)
+                .is_some_and(|vars| {
+                    vars.iter()
+                        .any(|v| v.get("name").and_then(Value::as_str) == Some("network"))
+                });
+            if !has_variable {
+                problems.push("no network variable".to_owned());
+            }
+            // A panel that forgets the filter shows every network whatever
+            // is selected, and nothing on the page says which panel that is.
+            let mut exprs = Vec::new();
+            expressions(dashboard, &mut exprs);
+            for expr in exprs {
+                let selectors = expr.matches("p2pobserver_").count();
+                let filtered = expr.matches(r#"network=~"$network""#).count();
+                if selectors != filtered {
+                    problems.push(format!("not every series is filtered by $network: {expr}"));
+                }
+            }
+        }
     }
     if dashboard.get("timezone").and_then(Value::as_str) != Some("utc") {
         problems.push("timezone is not utc".to_owned());
@@ -114,19 +212,27 @@ fn problems(dashboard: &Value) -> Vec<String> {
 }
 
 #[test]
-fn test_dashboards_are_playlist_dashboards_with_descriptions() {
+fn test_dashboards_follow_the_rules_of_their_directory() {
     let dir = Path::new(DASHBOARDS_DIR);
     let files = dashboard_files(dir);
     assert!(!files.is_empty(), "no dashboards in {}", dir.display());
 
     let mut failing = Vec::new();
     let mut uids = std::collections::HashSet::new();
+    let mut links = Vec::new();
     for file in &files {
         let name = file.strip_prefix(dir).unwrap().display().to_string();
         let content = fs::read_to_string(file).unwrap_or_else(|e| panic!("reading {name}: {e}"));
         let dashboard: Value =
             common::serde_json::from_str(&content).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let mut problems = problems(&dashboard);
+        let kind = kind_of(&name)
+            .unwrap_or_else(|| panic!("{name}: not in playlist/ or overview/, so no rules"));
+        links.extend(
+            linked_uids(&dashboard)
+                .into_iter()
+                .map(|uid| (name.clone(), uid)),
+        );
+        let mut problems = problems(&dashboard, kind);
         if let Some(uid) = dashboard.get("uid").and_then(Value::as_str)
             && !uids.insert(uid.to_owned())
         {
@@ -146,6 +252,14 @@ fn test_dashboards_are_playlist_dashboards_with_descriptions() {
         }
         println!();
         if !problems.is_empty() {
+            failing.push(name);
+        }
+    }
+    // A link to a dashboard that is not shipped is a 404 in Grafana, and
+    // nothing but a click finds it.
+    for (name, uid) in links {
+        if !uids.contains(&uid) {
+            println!("{name}: PROBLEM: a panel links to /d/{uid}, which is no dashboard here");
             failing.push(name);
         }
     }
@@ -190,33 +304,124 @@ mod tests {
 
     #[test]
     fn test_a_good_dashboard_has_no_problems() {
-        assert!(problems(&good()).is_empty());
+        assert!(problems(&good(), Kind::Playlist).is_empty());
     }
 
     #[test]
     fn test_each_rule() {
         let mut d = good();
         d["panels"].as_array_mut().unwrap().push(json!({}));
-        assert!(problems(&d).iter().any(|p| p.contains("2 panels")));
+        assert!(
+            problems(&d, Kind::Playlist)
+                .iter()
+                .any(|p| p.contains("2 panels"))
+        );
 
         let mut d = good();
         d["tags"] = json!(["pings"]);
-        assert!(problems(&d).iter().any(|p| p.contains("tag")));
+        assert!(
+            problems(&d, Kind::Playlist)
+                .iter()
+                .any(|p| p.contains("tag"))
+        );
 
         let mut d = good();
         d["timezone"] = json!("browser");
-        assert!(problems(&d).iter().any(|p| p.contains("utc")));
+        assert!(
+            problems(&d, Kind::Playlist)
+                .iter()
+                .any(|p| p.contains("utc"))
+        );
 
         let mut d = good();
         d["panels"][0]["targets"][0]["datasource"]["uid"] = json!("P1809F7CD0C75ACF3");
-        assert!(problems(&d).iter().any(|p| p.contains("P1809F7CD0C75ACF3")));
+        assert!(
+            problems(&d, Kind::Playlist)
+                .iter()
+                .any(|p| p.contains("P1809F7CD0C75ACF3"))
+        );
 
         let mut d = good();
         d["links"] = json!([]);
-        assert!(problems(&d).iter().any(|p| p.contains("description")));
+        assert!(
+            problems(&d, Kind::Playlist)
+                .iter()
+                .any(|p| p.contains("description"))
+        );
 
         let mut d = good();
         d["uid"] = json!("");
-        assert!(problems(&d).iter().any(|p| p.contains("uid")));
+        assert!(
+            problems(&d, Kind::Playlist)
+                .iter()
+                .any(|p| p.contains("uid"))
+        );
+    }
+
+    fn overview() -> Value {
+        let ds = json!({ "type": "prometheus", "uid": DATASOURCE_UID });
+        let panel = |expr: &str, link: &str| {
+            json!({ "datasource": ds, "links": [{ "url": link }],
+                    "targets": [{ "datasource": ds, "expr": expr }] })
+        };
+        json!({
+            "uid": "p2p-home",
+            "timezone": "utc",
+            "tags": ["p2p-observer"],
+            "links": [{ "type": "link", "icon": "doc", "url": "#", "title": "A description." }],
+            "templating": { "list": [{ "name": "network" }] },
+            "panels": [
+                panel(r#"p2pobserver_a{network=~"$network"}"#, "/d/a"),
+                panel(
+                    r#"sum(p2pobserver_b{network=~"$network", x="y"}) / sum(p2pobserver_c{network=~"$network"})"#,
+                    "https://example.org/d/elsewhere",
+                ),
+            ],
+        })
+    }
+
+    #[test]
+    fn test_a_good_overview_has_no_problems() {
+        assert_eq!(problems(&overview(), Kind::Overview), [] as [String; 0]);
+        assert_eq!(linked_uids(&overview()), ["a"]);
+    }
+
+    #[test]
+    fn test_each_overview_rule() {
+        let has = |d: &Value, what: &str| {
+            let found = problems(d, Kind::Overview);
+            assert!(found.iter().any(|p| p.contains(what)), "{what}: {found:?}");
+        };
+
+        let mut d = overview();
+        d["panels"].as_array_mut().unwrap().pop();
+        has(&d, "1 panels");
+
+        let mut d = overview();
+        d["tags"] = json!(["p2p-observer", PLAYLIST_TAG]);
+        has(&d, "puts it in the playlist");
+
+        let mut d = overview();
+        d["templating"]["list"] = json!([]);
+        has(&d, "no network variable");
+
+        // One selector of two left unfiltered is enough.
+        let mut d = overview();
+        d["panels"][1]["targets"][0]["expr"] =
+            json!(r#"sum(p2pobserver_b{network=~"$network"}) / sum(p2pobserver_c)"#);
+        has(&d, "p2pobserver_c");
+
+        // And the rules every dashboard is held to still apply.
+        let mut d = overview();
+        d["timezone"] = json!("browser");
+        has(&d, "utc");
+    }
+
+    #[test]
+    fn test_the_directory_decides_the_rules() {
+        assert_eq!(kind_of("playlist/pings-rtt.json"), Some(Kind::Playlist));
+        assert_eq!(kind_of("overview/home.json"), Some(Kind::Overview));
+        assert_eq!(kind_of("home.json"), None);
+        assert_eq!(kind_of("other/home.json"), None);
     }
 }

@@ -134,6 +134,28 @@ polling off, and none of these series then exist.
 
 ## Dashboards
 
+`dashboards/overview/home.json` is the page to start from: how the observer
+is doing, on one screen and then some. From the top, whether it is running
+(the age of the last event, open connections, the event rate and delay,
+what was dropped, restarts), whom it reaches (open connections and the
+address book over time, how attempts end and why they fail), whether it
+follows the chain (the header tip against the best height announced, block
+propagation, announcements the tree could not place), how sessions end and
+what the path to peers looks like, who is out there, the address gossip,
+and the pipeline itself.
+
+It has a `network` variable, where the playlist dashboards split every
+panel by network instead. Most panels link to the playlist dashboard that
+goes into the same question, at the top right of the panel. To make it
+Grafana's home page, point `default_home_dashboard_path` in the
+`[dashboards]` section of the Grafana configuration at the file. It is
+tagged `p2p-observer` and not `p2p-observer-playlist`, so it stays out of
+the playlist.
+
+The tiles for open connections, the header tip and the chain tips read the
+gauges the tool polls from the observer, and show `no data` while it does
+not answer.
+
 `dashboards/playlist/` holds Grafana dashboards for a playlist, one per
 question: each has a single panel and a description, and is tagged
 `p2p-observer-playlist` plus a topic (`pipeline`, `connections`,
@@ -161,8 +183,10 @@ datasources:
     url: http://127.0.0.1:9090
 ```
 
-A test checks every dashboard for the single panel, the description, the
-tag, UTC and the datasource uid, and lists them:
+A test checks every dashboard for the description, UTC and the datasource
+uid; a playlist dashboard for its single panel and tag; and the overview
+for filtering every series by `$network` and linking only to dashboards
+that exist. It lists them:
 
 ```
 cargo test -p metrics --test dashboards -- --nocapture
