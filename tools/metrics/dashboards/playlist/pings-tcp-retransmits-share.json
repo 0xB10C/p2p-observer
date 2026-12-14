@@ -122,7 +122,7 @@
             "uid": "prometheus-p2p-observer"
           },
           "editorMode": "code",
-          "expr": "1 - sum by (network) (rate(p2pobserver_ping_tcp_retransmits_bucket{le=\"0\"}[1h])) / sum by (network) (rate(p2pobserver_ping_tcp_retransmits_count[1h]))",
+          "expr": "1 - sum by (network) (rate(p2pobserver_ping_tcp_retransmits_bucket{le=~\"0(\\\\.0)?\"}[1h])) / sum by (network) (rate(p2pobserver_ping_tcp_retransmits_count[1h]))",
           "legendFormat": "{{network}}",
           "range": true,
           "refId": "A"
