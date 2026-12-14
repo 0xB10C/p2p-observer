@@ -39,6 +39,10 @@ here, and answer "is the data complete and current?":
 - `connection_attempts_total{result="our_fault"}`: attempts that said
   nothing about the peer, by what was wrong on our side -- the Tor proxy
   down, a network unreachable.
+- `observer_open_connections`, `observer_dialing_attempts`,
+  `observer_addresses` by class, `observer_header_tip_height` and
+  `observer_chain_tips`: the observer's state right now, asked of it rather
+  than counted from events. See below.
 
 The **network** metrics are what the events say about the peers:
 
@@ -100,10 +104,33 @@ zero, and every later announcement of the same hash is a sample. A block
 whose first sighting this tool did not see -- it started later, or that
 event was dropped -- yields no samples.
 
-Open connections are not counted. That would need the tool to remember
-every connection from its handshake to its result and to guess at the ones
-that were open when it started; the websocket tool's connections page is
-where that population is shown.
+Open connections are not counted from events. That would need the tool to
+remember every connection from its handshake to its result and to guess at
+the ones that were open when it started.
+
+## What the observer is asked
+
+The observer already knows how many sessions are open, so it is asked: every
+`--rpc-interval-secs`, 30 by default, the tool calls `addresses.info` and
+`headertree.tips` on the RPC of every network it has seen an event from, and
+of the one named with `--network` whether or not it has sent anything. A
+network is asked for the first time as soon as its first event arrives.
+
+- `observer_open_connections` and `observer_dialing_attempts`: sessions open
+  and attempts in flight.
+- `observer_addresses{class}`: the address book, by `unknown`, `good`,
+  `was_good` and `bad`. The four add up to its size.
+- `observer_header_tip_height` and `observer_chain_tips`: the active tip of
+  the header tree, and how many tips it holds. More than one tip is a branch
+  the tree has headers of.
+- `observer_rpc_polls_total` by method and result, `ok`, `timeout` or
+  `error`.
+
+These are gauges of somebody else's state, so a poll that fails removes
+what it would have set instead of leaving the last answer in place: an
+observer that has stopped answering shows as no data, not as the number of
+connections it had when it last did. `--rpc-interval-secs 0` turns the
+polling off, and none of these series then exist.
 
 ## Dashboards
 
@@ -149,11 +176,18 @@ Serve Prometheus metrics computed from p2p-observer events
 Usage: p2p-observer-metrics [OPTIONS]
 
 Options:
-  -a, --nats-url <NATS_URL>  The NATS server to subscribe to [default: nats://localhost:4222]
-  -n, --network <NETWORK>    Only events of this network; all networks by default
-  -l, --listen <LISTEN>      The address the HTTP server listens on; the metrics are at /metrics [default: 127.0.0.1:8282]
-  -h, --help                 Print help
-  -V, --version              Print version
+  -a, --nats-url <NATS_URL>
+          The NATS server to subscribe to [default: nats://localhost:4222]
+  -n, --network <NETWORK>
+          Only events of this network; all networks by default
+  -l, --listen <LISTEN>
+          The address the HTTP server listens on; the metrics are at /metrics [default: 127.0.0.1:8282]
+      --rpc-interval-secs <RPC_INTERVAL_SECS>
+          Seconds between two polls of the observer's RPC for its open connections, address book and header tree; 0 turns the polling off [default: 30]
+  -h, --help
+          Print help
+  -V, --version
+          Print version
 ```
 
 `RUST_LOG` sets the log level, `info` by default.

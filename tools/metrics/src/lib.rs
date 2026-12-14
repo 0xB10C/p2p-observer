@@ -18,6 +18,10 @@
 //! on its own. The only memory between events is per network, and small:
 //! which observer run is sending, the best height announced, and the first
 //! sighting of the last few blocks, from which propagation is measured.
+//!
+//! What an event cannot say -- how many sessions are open right now, what
+//! the address book holds -- is asked of the observer over its RPC instead of
+//! reconstructed here. See `poll`.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -38,6 +42,7 @@ use common::{async_nats, tokio, tracing};
 
 pub mod labels;
 pub mod metrics;
+pub mod poll;
 pub mod server;
 
 use labels::{Bounded, OTHER};
@@ -67,6 +72,11 @@ pub struct Args {
     /// The address the HTTP server listens on; the metrics are at /metrics
     #[arg(short, long, default_value = "127.0.0.1:8282")]
     pub listen: String,
+
+    /// Seconds between two polls of the observer's RPC for its open
+    /// connections, address book and header tree; 0 turns the polling off
+    #[arg(long, default_value_t = 30)]
+    pub rpc_interval_secs: u64,
 }
 
 impl Args {
@@ -216,6 +226,16 @@ async fn await_subscription(nats: &async_nats::Client) -> Result<()> {
     }
 }
 
+/// The next tick of the poll timer, or never when polling is off.
+async fn next_poll(timer: &mut Option<tokio::time::Interval>) {
+    match timer {
+        Some(timer) => {
+            timer.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// Runs the tool until `shutdown` turns true. `bound_addr` receives the
 /// address the HTTP server listens on, for tests that bind port 0, once the
 /// tool is ready: the listener is up and the server has the subscription.
@@ -252,6 +272,27 @@ pub async fn run(
         let _ = tx.send(addr);
     }
 
+    // What the events cannot say is asked of the observer, on a timer. Each
+    // poll is a task of its own: a request waits up to its timeout, and the
+    // events are not held up behind it.
+    let rpc_timeout = poll::RPC_TIMEOUT.min(Duration::from_secs(args.rpc_interval_secs));
+    let mut poll_timer = (args.rpc_interval_secs > 0).then(|| {
+        let mut timer = tokio::time::interval(Duration::from_secs(args.rpc_interval_secs));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        timer
+    });
+    if poll_timer.is_none() {
+        tracing::info!(target: TARGET, "not polling the observer's RPC (--rpc-interval-secs 0)");
+    }
+    let poll = |network: &str| {
+        tokio::spawn(poll::poll(
+            nats.clone(),
+            network.to_owned(),
+            rpc_timeout,
+            metrics.clone(),
+        ));
+    };
+
     let mut state = State::default();
     let result = loop {
         tokio::select! {
@@ -259,7 +300,26 @@ pub async fn run(
                 let Some(msg) = msg else {
                     break Err(common::anyhow::anyhow!("the NATS subscription ended"));
                 };
+                let known = state.networks.len();
                 handle_message(&msg.subject, &msg.payload, &metrics, &mut state, now_ms());
+                // Which observers are out there is learned from their events,
+                // and a new one is asked at once rather than an interval on.
+                if poll_timer.is_some() && state.networks.len() != known
+                    && let Some(network) = network_of(&msg.subject)
+                {
+                    poll(network);
+                }
+            }
+            _ = next_poll(&mut poll_timer) => {
+                // The network asked for is polled whether or not it has sent
+                // anything: an observer with no peers is silent on the event
+                // stream and still has an answer.
+                if let Some(network) = &args.network && !state.networks.contains_key(network) {
+                    poll(network);
+                }
+                for network in state.networks.keys() {
+                    poll(network);
+                }
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -831,6 +891,7 @@ mod tests {
             nats_url: String::new(),
             network: None,
             listen: String::new(),
+            rpc_interval_secs: 0,
         };
         assert_eq!(all.subject(), "p2p-observer.*.*");
         let one = Args {

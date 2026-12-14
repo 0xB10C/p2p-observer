@@ -141,6 +141,12 @@ pub struct Metrics {
     pub observer_dropped_events: IntGaugeVec,
     pub observer_dropped_events_by_kind: IntGaugeVec,
     pub observer_restarts_total: IntCounterVec,
+    pub observer_open_connections: IntGaugeVec,
+    pub observer_dialing_attempts: IntGaugeVec,
+    pub observer_addresses: IntGaugeVec,
+    pub observer_header_tip_height: IntGaugeVec,
+    pub observer_chain_tips: IntGaugeVec,
+    pub observer_rpc_polls_total: IntCounterVec,
 
     // Attempts and sessions.
     pub connection_attempts_total: IntCounterVec,
@@ -304,6 +310,49 @@ impl Metrics {
                 "observer_restarts_total",
                 "Times the observer's instance id changed between two events.",
                 &["network"],
+            )?,
+            observer_open_connections: gauge(
+                &r,
+                "observer_open_connections",
+                "Sessions open right now, as the observer answers over its RPC. Absent \
+                 while the observer does not answer.",
+                &["network"],
+            )?,
+            observer_dialing_attempts: gauge(
+                &r,
+                "observer_dialing_attempts",
+                "Connection attempts in flight right now, from the same RPC answer.",
+                &["network"],
+            )?,
+            observer_addresses: gauge(
+                &r,
+                "observer_addresses",
+                "Addresses in the observer's address book by class: unknown has never \
+                 produced a result, good connected on its last attempt, was_good has \
+                 connected before but not most recently, bad never has.",
+                &["network", "class"],
+            )?,
+            observer_header_tip_height: gauge(
+                &r,
+                "observer_header_tip_height",
+                "Height of the active tip of the observer's header tree. Absent while \
+                 the observer does not answer.",
+                &["network"],
+            )?,
+            observer_chain_tips: gauge(
+                &r,
+                "observer_chain_tips",
+                "Tips in the observer's header tree, the active one included: one more \
+                 for every branch it holds headers of.",
+                &["network"],
+            )?,
+            observer_rpc_polls_total: counter(
+                &r,
+                "observer_rpc_polls_total",
+                "Requests to the observer's RPC for the gauges above, by method and by \
+                 result: ok, timeout, or error for no observer listening or an answer \
+                 that did not read.",
+                &["network", "method", "result"],
             )?,
 
             connection_attempts_total: counter(
