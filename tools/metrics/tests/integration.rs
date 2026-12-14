@@ -12,6 +12,7 @@ use common::events::{
     AnnouncementType, BlockAnnouncement, ConnectionResult, DisconnectReason, FeeFilter, Handshake,
     PeerEvent, PingRtt, peer_event,
 };
+use common::futures_util::StreamExt;
 use common::prost::Message;
 use common::tokio::io::{AsyncReadExt, AsyncWriteExt};
 use common::tokio::net::TcpStream;
@@ -31,7 +32,12 @@ struct Harness {
 }
 
 impl Harness {
+    /// Without the RPC polling, which most tests have no observer to answer.
     async fn start(network: Option<&str>) -> Option<Self> {
+        Self::start_polling(network, 0).await
+    }
+
+    async fn start_polling(network: Option<&str>, rpc_interval_secs: u64) -> Option<Self> {
         let _ = common::tracing_subscriber::fmt()
             .with_env_filter("debug")
             .with_test_writer()
@@ -42,6 +48,7 @@ impl Harness {
             nats_url: nats.url().to_owned(),
             network: network.map(str::to_owned),
             listen: "127.0.0.1:0".to_owned(),
+            rpc_interval_secs,
         };
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (bound_tx, bound_rx) = oneshot::channel();
@@ -462,4 +469,162 @@ async fn test_an_event_published_at_readiness_is_not_lost() {
             "round {round}"
         );
     }
+}
+
+/// Answers `method` for `network` the way the observer does, until dropped.
+struct Responder(tokio::task::JoinHandle<()>);
+
+impl Responder {
+    async fn start(h: &Harness, network: &str, method: &str, reply: &'static str) -> Self {
+        let client = h.publisher.clone();
+        let mut requests = client
+            .subscribe(format!("p2p-observer.{network}.rpc.{method}"))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        Responder(tokio::spawn(async move {
+            while let Some(request) = requests.next().await {
+                if let Some(inbox) = request.reply {
+                    client.publish(inbox, reply.into()).await.unwrap();
+                }
+            }
+        }))
+    }
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The observer's state is fetched over its RPC as soon as its first event
+/// shows it is there, and is gone from the output once it stops answering.
+///
+/// The second half is the point of removing rather than keeping: the last
+/// answer of an observer that no longer answers is not how things are, and
+/// a home dashboard reading it would show a healthy observer for as long as
+/// there was none.
+#[tokio::test]
+async fn test_observer_state_is_polled_and_removed_when_unanswered() {
+    let Some(h) = Harness::start_polling(None, 1).await else {
+        eprintln!("NATS_SERVER_BINARY not set, skipping");
+        return;
+    };
+    let info = Responder::start(
+        &h,
+        "signet",
+        "addresses.info",
+        r#"{"bad":19,"connected":8,"dialing":3,"good":42,"total":2622,"unknown":2556,"was_good":5}"#,
+    )
+    .await;
+    let _tips = Responder::start(
+        &h,
+        "signet",
+        "headertree.tips",
+        r#"[{"branch_len":0,"hash":"00aa","height":225381,"status":"active"},{"branch_len":1,"hash":"00bb","height":225380,"status":"headers-only"}]"#,
+    )
+    .await;
+
+    // Nothing is asked before an event says which observer is out there.
+    h.publish(
+        "signet",
+        "fee_filter",
+        &event(1, 0, peer_event::Event::FeeFilter(FeeFilter::default())),
+    )
+    .await;
+
+    let net = [("network", "signet")];
+    let tips_ok = sample(
+        "p2pobserver_observer_rpc_polls_total",
+        &[
+            ("network", "signet"),
+            ("method", "headertree.tips"),
+            ("result", "ok"),
+        ],
+    );
+    // The tips are asked for second, so both answers are in by then.
+    let m = h.scrape_until(&tips_ok).await;
+    assert_eq!(
+        m[&sample("p2pobserver_observer_open_connections", &net)],
+        8.0
+    );
+    assert_eq!(
+        m[&sample("p2pobserver_observer_dialing_attempts", &net)],
+        3.0
+    );
+    for (class, count) in [
+        ("unknown", 2556.0),
+        ("good", 42.0),
+        ("was_good", 5.0),
+        ("bad", 19.0),
+    ] {
+        assert_eq!(
+            m[&sample(
+                "p2pobserver_observer_addresses",
+                &[("network", "signet"), ("class", class)]
+            )],
+            count,
+            "{class}"
+        );
+    }
+    assert_eq!(
+        m[&sample("p2pobserver_observer_header_tip_height", &net)],
+        225381.0
+    );
+    assert_eq!(m[&sample("p2pobserver_observer_chain_tips", &net)], 2.0);
+
+    // The address manager's side stops answering; the header tree's does not.
+    drop(info);
+    let m = h
+        .scrape_until(&sample(
+            "p2pobserver_observer_rpc_polls_total",
+            &[
+                ("network", "signet"),
+                ("method", "addresses.info"),
+                ("result", "error"),
+            ],
+        ))
+        .await;
+    assert!(!m.contains_key(&sample("p2pobserver_observer_open_connections", &net)));
+    assert!(!m.contains_key(&sample("p2pobserver_observer_dialing_attempts", &net)));
+    assert!(
+        !m.keys().any(|s| s.name == "p2pobserver_observer_addresses"),
+        "{m:#?}"
+    );
+    assert_eq!(
+        m[&sample("p2pobserver_observer_header_tip_height", &net)],
+        225381.0,
+        "one method failing does not take the other's gauges with it"
+    );
+}
+
+/// A network named on the command line is polled without waiting for an
+/// event: an observer with no peers yet is silent and still has an answer.
+#[tokio::test]
+async fn test_the_named_network_is_polled_before_any_event() {
+    let Some(h) = Harness::start_polling(Some("signet"), 1).await else {
+        eprintln!("NATS_SERVER_BINARY not set, skipping");
+        return;
+    };
+    let _info = Responder::start(
+        &h,
+        "signet",
+        "addresses.info",
+        r#"{"bad":0,"connected":0,"dialing":0,"good":0,"total":0,"unknown":0,"was_good":0}"#,
+    )
+    .await;
+    let m = h
+        .scrape_until(&sample(
+            "p2pobserver_observer_open_connections",
+            &[("network", "signet")],
+        ))
+        .await;
+    assert_eq!(
+        m[&sample(
+            "p2pobserver_observer_open_connections",
+            &[("network", "signet")]
+        )],
+        0.0
+    );
 }
