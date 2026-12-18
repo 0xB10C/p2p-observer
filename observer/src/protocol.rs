@@ -18,7 +18,7 @@ use common::{
     tracing::Instrument,
 };
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::unix::io::RawFd;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1540,16 +1540,16 @@ pub(crate) fn build_version(
         .duration_since(UNIX_EPOCH)
         .expect("system time before unix epoch")
         .as_secs() as i64;
+    let services = ServiceFlags::NETWORK | ServiceFlags::WITNESS;
 
     NetworkMessage::Version(message_network::VersionMessage {
         version: ProtocolVersion::WTXID_RELAY_VERSION,
-        services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+        services,
         timestamp,
         receiver: version_receiver(peer, peer_services),
-        sender: address::Address::new(
-            &SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            ServiceFlags::NONE,
-        ),
+        // Our own address is never claimed, only our services: we accept no
+        // connections, and Bitcoin Core leaves its own blank as well.
+        sender: address::Address::new(&NO_ADDRESS, services),
         nonce: rand::random(),
         user_agent: UserAgent::from_nonstandard(user_agent),
         start_height,
@@ -1595,6 +1595,7 @@ mod tests {
         tokio::{io::BufReader, net::TcpStream},
         tracing_subscriber,
     };
+    use std::net::Ipv4Addr;
 
     fn setup() {
         let _ = tracing_subscriber::fmt()
@@ -1837,6 +1838,25 @@ mod tests {
         // Nothing known of the peer is no services, not a guess at some.
         let receiver = receiver_on_the_wire(PeerAddr::TorV3([7; 32], 8333), 0);
         assert_eq!(receiver, wire(0, [0; 16], 0));
+    }
+
+    /// Our own address is never claimed, whoever the peer is, but the
+    /// services beside it are the ones the message itself announces.
+    #[test]
+    fn test_version_sender_is_blank_with_our_services() {
+        let ours = (ServiceFlags::NETWORK | ServiceFlags::WITNESS).to_u64();
+        for peer in [
+            PeerAddr::Ipv4([1, 2, 3, 4], 8333),
+            PeerAddr::TorV3([7; 32], 8333),
+        ] {
+            let NetworkMessage::Version(v) = build_version(USER_AGENT, 0, peer, CORE_SERVICES)
+            else {
+                unreachable!()
+            };
+            let sender = common::bitcoin::consensus::serialize(&v.sender);
+            assert_eq!(sender, wire(ours, [0; 16], 0), "{peer}");
+            assert_eq!(v.services.to_u64(), ours);
+        }
     }
 
     /// A peer may ask for headers faster than we are willing to answer: the
