@@ -136,6 +136,10 @@ pub struct Gossiped {
 pub struct Dial {
     pub addr: PeerAddr,
     pub transport: TransportHint,
+    /// The services the book holds for the address: what it was last
+    /// announced with, or what it claimed when we last connected. Zero when
+    /// nothing is known, as for a seed.
+    pub services: u64,
 }
 
 /// Which networks the operator has enabled.
@@ -466,6 +470,7 @@ impl Book {
                     Dial {
                         addr: *addr,
                         transport: TransportHint::Unknown,
+                        services: entry.services,
                     },
                 );
             }
@@ -666,6 +671,7 @@ impl Book {
             let dial = Dial {
                 addr: *addr,
                 transport: entry.transport,
+                services: entry.services,
             };
 
             if entry.origin == Origin::Manual {
@@ -1852,6 +1858,7 @@ mod tests {
                 Dial {
                     addr: ip(1, 2, 3, i),
                     transport: TransportHint::Unknown,
+                    services: 0,
                 },
             );
         }
@@ -1865,6 +1872,7 @@ mod tests {
             Dial {
                 addr: ip(1, 2, 3, 4),
                 transport: TransportHint::Unknown,
+                services: 0,
             },
         );
         assert!(z.items.is_empty());

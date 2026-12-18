@@ -40,7 +40,7 @@ use crate::addresses::policy;
 use crate::connection::attempt;
 use crate::headertree::HeaderTree;
 use crate::headertree::testing::{mine_header, regtest_params};
-use crate::protocol::{Config, GETHEADERS_BURST, build_version};
+use crate::protocol::{Config, GETHEADERS_BURST, UNADDRESSED, build_version};
 use crate::transport::{TransportReader, TransportV1Reader, TransportV1Writer, TransportWriter};
 
 const MAGIC: Magic = Magic::REGTEST;
@@ -125,8 +125,13 @@ impl Peer {
             },
         };
         while !matches!(peer.recv().await, NetworkMessage::Version(_)) {}
-        peer.send(build_version(crate::protocol::USER_AGENT, 0))
-            .await;
+        peer.send(build_version(
+            crate::protocol::USER_AGENT,
+            0,
+            UNADDRESSED,
+            0,
+        ))
+        .await;
         peer.send(NetworkMessage::Verack).await;
         while !matches!(peer.recv().await, NetworkMessage::Verack) {}
         // The last thing the observer sends unprompted, so once it is here the
@@ -210,6 +215,7 @@ async fn meet(blocks: usize, tune: impl FnOnce(&mut Config)) -> (Peer, Observed)
         // which accepts exactly once.
         addr: PeerAddr::Ipv4([127, 0, 0, 1], port),
         transport: TransportHint::V1Only,
+        services: 0,
     };
     let task = tokio::spawn(attempt(dial, cfg, handle));
     let peer = Peer::accept(listener).await;
@@ -492,7 +498,8 @@ async fn test_an_unparseable_payload_is_skipped_and_the_session_carries_on() {
 #[tokio::test]
 async fn test_a_replayed_version_does_not_change_what_was_published() {
     let (mut peer, mut observed) = meet(1, |_| {}).await;
-    peer.send(build_version("/liar:9.9.9/", 999_999)).await;
+    peer.send(build_version("/liar:9.9.9/", 999_999, UNADDRESSED, 0))
+        .await;
     peer.send(ask_from(vec![nowhere(0)])).await;
     let answered = answers(&peer.hang_up_and_drain().await);
     assert_eq!(answered, vec![1], "the session did not survive the replay");
