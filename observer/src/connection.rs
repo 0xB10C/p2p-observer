@@ -740,7 +740,7 @@ mod tests {
     use super::*;
     use crate::addresses::Lifecycle;
     use crate::headertree::HeaderTree;
-    use crate::protocol::build_version;
+    use crate::protocol::{UNADDRESSED, build_version};
     use crate::transport::{TransportReader, TransportWriter};
     use common::p2p::{Magic, message::NetworkMessage};
     use common::{
@@ -794,7 +794,11 @@ mod tests {
             }
         }
         writer
-            .send(build_version(PEER_USER_AGENT, PEER_START_HEIGHT))
+            .send(build_version(
+                PEER_USER_AGENT,
+                PEER_START_HEIGHT,
+                UNADDRESSED,
+            ))
             .await
             .unwrap();
         writer.send(NetworkMessage::Verack).await.unwrap();
