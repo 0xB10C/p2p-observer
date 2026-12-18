@@ -355,6 +355,7 @@ pub(crate) async fn bootstrap_attempt(
     let dial = Dial {
         addr,
         transport: TransportHint::Unknown,
+        services: 0,
     };
     async move {
         // The manager is not dialling yet, but the session still reports
@@ -541,6 +542,7 @@ async fn connect_v2(id: u64, dial: &Dial, cfg: &Config, addrman: &Handle) -> Res
             transport_version: 2,
             connection_id: id,
             addr: dial.addr,
+            peer_services: dial.services,
             raw_fd,
             cfg,
             addrman,
@@ -565,6 +567,7 @@ async fn connect_v1(id: u64, dial: &Dial, cfg: &Config, addrman: &Handle) -> Res
             transport_version: 1,
             connection_id: id,
             addr: dial.addr,
+            peer_services: dial.services,
             raw_fd,
             cfg,
             addrman,
@@ -798,6 +801,7 @@ mod tests {
                 PEER_USER_AGENT,
                 PEER_START_HEIGHT,
                 UNADDRESSED,
+                0,
             ))
             .await
             .unwrap();
@@ -837,6 +841,7 @@ mod tests {
         let dial = Dial {
             addr: PeerAddr::Ipv4([127, 0, 0, 1], listen_addr.port()),
             transport: TransportHint::Unknown,
+            services: 0,
         };
         let result = connect_v1(0, &dial, &test_config(event_tx), &handle).await;
         server.await.unwrap();
@@ -873,6 +878,7 @@ mod tests {
         let dial = Dial {
             addr: PeerAddr::Ipv4([127, 0, 0, 1], listen_addr.port()),
             transport: TransportHint::V2,
+            services: 0,
         };
         let result = connect_v2(0, &dial, &test_config(event_tx), &handle).await;
         server.await.unwrap();
@@ -921,6 +927,7 @@ mod tests {
         let dial = Dial {
             addr: PeerAddr::Ipv4([127, 0, 0, 1], listen_addr.port()),
             transport: TransportHint::V1Only,
+            services: 0,
         };
         tokio::spawn(attempt(dial, cfg, handle));
 
@@ -1045,6 +1052,7 @@ mod tests {
         let dial = Dial {
             addr: PeerAddr::Ipv4([127, 0, 0, 1], listen_addr.port()),
             transport: TransportHint::V1Only,
+            services: 0,
         };
 
         let err = connect_v1(0, &dial, &test_config(event_tx), &handle)
@@ -1091,6 +1099,7 @@ mod tests {
         let dial = Dial {
             addr,
             transport: TransportHint::Unknown,
+            services: 0,
         };
 
         let err = connect_and_run(0, &dial, &test_config(event_tx), &handle)
@@ -1136,6 +1145,7 @@ mod tests {
             Dial {
                 addr,
                 transport: TransportHint::V1Only,
+                services: 0,
             },
             test_config(event_tx),
             handle,

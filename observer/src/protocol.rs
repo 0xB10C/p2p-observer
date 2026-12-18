@@ -452,6 +452,9 @@ pub(crate) struct Session<'a> {
     pub(crate) transport_version: u8,
     pub(crate) connection_id: u64,
     pub(crate) addr: PeerAddr,
+    /// The services the address book holds for the peer, which is what the
+    /// version message we send says of it. Zero when the book holds none.
+    pub(crate) peer_services: u64,
     /// Raw file descriptor of the TCP socket, used to query OS-level TCP stats.
     pub(crate) raw_fd: RawFd,
     pub(crate) cfg: &'a Config,
@@ -471,6 +474,7 @@ pub(crate) async fn run_session(
         transport_version,
         connection_id,
         addr,
+        peer_services,
         raw_fd,
         cfg,
         addrman,
@@ -485,6 +489,7 @@ pub(crate) async fn run_session(
             &cfg.user_agent,
             *tip_height as i32,
             addr,
+            peer_services,
         ),
     )
     .await
@@ -636,9 +641,10 @@ pub(crate) async fn version_handshake(
     user_agent: &str,
     tip_height: i32,
     peer: PeerAddr,
+    peer_services: u64,
 ) -> Result<HandshakeInfo> {
     writer
-        .send(build_version(user_agent, tip_height, peer))
+        .send(build_version(user_agent, tip_height, peer, peer_services))
         .await?;
 
     let mut peer_version: Option<message_network::VersionMessage> = None;
@@ -1512,18 +1518,24 @@ const NO_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED)
 ///
 /// A routable IPv4 or IPv6 peer is named with its address and port. The field
 /// is a 16-byte addrv1 address, which cannot hold a Tor v3, I2P or CJDNS
-/// address, so those are left blank, as is anything not routable.
-fn version_receiver(peer: PeerAddr) -> address::Address {
+/// address, so those are left blank, as is anything not routable. The
+/// services are what the address book holds for the peer in every case.
+fn version_receiver(peer: PeerAddr, peer_services: u64) -> address::Address {
     let socket = match peer {
         PeerAddr::Ipv4(..) | PeerAddr::Ipv6(..) if peer.is_routable() => {
             peer.socket_addr().unwrap_or(NO_ADDRESS)
         }
         _ => NO_ADDRESS,
     };
-    address::Address::new(&socket, ServiceFlags::NONE)
+    address::Address::new(&socket, ServiceFlags::from(peer_services))
 }
 
-pub(crate) fn build_version(user_agent: &str, start_height: i32, peer: PeerAddr) -> NetworkMessage {
+pub(crate) fn build_version(
+    user_agent: &str,
+    start_height: i32,
+    peer: PeerAddr,
+    peer_services: u64,
+) -> NetworkMessage {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system time before unix epoch")
@@ -1533,7 +1545,7 @@ pub(crate) fn build_version(user_agent: &str, start_height: i32, peer: PeerAddr)
         version: ProtocolVersion::WTXID_RELAY_VERSION,
         services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
         timestamp,
-        receiver: version_receiver(peer),
+        receiver: version_receiver(peer, peer_services),
         sender: address::Address::new(
             &SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             ServiceFlags::NONE,
@@ -1628,7 +1640,7 @@ mod tests {
         // announcements reach the tests too.
         let (event_tx, events) = mpsc::channel(crate::emit::GOSSIP_SHED_BELOW + 64);
         let (addrman, g, l, c) = crate::addresses::channels();
-        let NetworkMessage::Version(version) = build_version(USER_AGENT, 0, UNADDRESSED) else {
+        let NetworkMessage::Version(version) = build_version(USER_AGENT, 0, UNADDRESSED, 0) else {
             unreachable!()
         };
         let conn = Connection {
@@ -1759,16 +1771,16 @@ mod tests {
             NetworkMessage::Version(v) => v.nonce,
             other => panic!("not a version message: {other:?}"),
         };
-        let first = nonce(build_version(USER_AGENT, 0, UNADDRESSED));
-        let second = nonce(build_version(USER_AGENT, 0, UNADDRESSED));
+        let first = nonce(build_version(USER_AGENT, 0, UNADDRESSED, 0));
+        let second = nonce(build_version(USER_AGENT, 0, UNADDRESSED, 0));
         assert_ne!(first, 0);
         assert_ne!(first, second);
     }
 
     /// The receiver of the version message sent to `peer`, as it goes on the
     /// wire: eight bytes of services, sixteen of address, two of port.
-    fn receiver_on_the_wire(peer: PeerAddr) -> Vec<u8> {
-        let NetworkMessage::Version(v) = build_version(USER_AGENT, 0, peer) else {
+    fn receiver_on_the_wire(peer: PeerAddr, peer_services: u64) -> Vec<u8> {
+        let NetworkMessage::Version(v) = build_version(USER_AGENT, 0, peer, peer_services) else {
             unreachable!()
         };
         common::bitcoin::consensus::serialize(&v.receiver)
@@ -1782,23 +1794,28 @@ mod tests {
         out
     }
 
-    /// A peer reached by IP is told the address and port we dialled.
+    /// NODE_NETWORK | NODE_WITNESS | NODE_NETWORK_LIMITED | NODE_P2P_V2, what
+    /// a current Bitcoin Core node is announced with.
+    const CORE_SERVICES: u64 = 0xc09;
+
+    /// A peer reached by IP is told the address and port we dialled, with the
+    /// services the address book holds for it.
     #[test]
     fn test_version_names_an_ip_peer_as_the_receiver() {
-        let receiver = receiver_on_the_wire(PeerAddr::Ipv4([1, 2, 3, 4], 8333));
+        let receiver = receiver_on_the_wire(PeerAddr::Ipv4([1, 2, 3, 4], 8333), CORE_SERVICES);
         let mut mapped = [0u8; 16];
         mapped[10..].copy_from_slice(&[0xff, 0xff, 1, 2, 3, 4]);
-        assert_eq!(receiver, wire(0, mapped, 8333));
+        assert_eq!(receiver, wire(CORE_SERVICES, mapped, 8333));
 
         let v6 = "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets();
-        let receiver = receiver_on_the_wire(PeerAddr::Ipv6(v6, 38333));
-        assert_eq!(receiver, wire(0, v6, 38333));
+        let receiver = receiver_on_the_wire(PeerAddr::Ipv6(v6, 38333), CORE_SERVICES);
+        assert_eq!(receiver, wire(CORE_SERVICES, v6, 38333));
     }
 
     /// The receiver is a 16-byte addrv1 address, which cannot hold a Tor v3,
     /// I2P or CJDNS address, and an address that is not routable is nobody's
     /// to be told. All of them get sixteen zero bytes and port zero -- not
-    /// the IPv4-mapped `0.0.0.0`.
+    /// the IPv4-mapped `0.0.0.0` -- and still the services we hold.
     #[test]
     fn test_version_leaves_the_receiver_blank_when_it_cannot_be_named() {
         let mut cjdns = [0u8; 16];
@@ -1814,9 +1831,12 @@ mod tests {
             PeerAddr::Ipv4([1, 2, 3, 4], 0),
             UNADDRESSED,
         ] {
-            let receiver = receiver_on_the_wire(peer);
-            assert_eq!(receiver, wire(0, [0; 16], 0), "{peer}");
+            let receiver = receiver_on_the_wire(peer, CORE_SERVICES);
+            assert_eq!(receiver, wire(CORE_SERVICES, [0; 16], 0), "{peer}");
         }
+        // Nothing known of the peer is no services, not a guess at some.
+        let receiver = receiver_on_the_wire(PeerAddr::TorV3([7; 32], 8333), 0);
+        assert_eq!(receiver, wire(0, [0; 16], 0));
     }
 
     /// A peer may ask for headers faster than we are willing to answer: the
@@ -2877,7 +2897,7 @@ mod tests {
     /// A version message as a peer of this protocol version and user agent
     /// would send it.
     fn peer_version(version: u32, user_agent: &str) -> NetworkMessage {
-        let NetworkMessage::Version(mut v) = build_version(user_agent, 0, UNADDRESSED) else {
+        let NetworkMessage::Version(mut v) = build_version(user_agent, 0, UNADDRESSED, 0) else {
             unreachable!()
         };
         v.version = ProtocolVersion::from_nonstandard(version);
@@ -2889,7 +2909,7 @@ mod tests {
     async fn handshake_with(script: Vec<NetworkMessage>) -> (HandshakeInfo, Vec<String>) {
         let mut r = Scripted(script.into());
         let mut w = Captured(Vec::new());
-        let info = version_handshake(&mut r, &mut w, USER_AGENT, 0, UNADDRESSED)
+        let info = version_handshake(&mut r, &mut w, USER_AGENT, 0, UNADDRESSED, 0)
             .await
             .expect("the handshake did not complete");
         let sent = w.0.iter().map(|m| m.command().to_string()).collect();
@@ -2897,14 +2917,14 @@ mod tests {
     }
 
     /// The version message the handshake opens with is addressed to the peer
-    /// the handshake was given.
+    /// the handshake was given, with the services it was given.
     #[tokio::test]
     async fn test_handshake_addresses_its_version_to_the_peer() {
         let mut r =
             Scripted(vec![peer_version(70016, "/peer:1.0/"), NetworkMessage::Verack].into());
         let mut w = Captured(Vec::new());
         let peer = PeerAddr::Ipv4([1, 2, 3, 4], 8333);
-        version_handshake(&mut r, &mut w, USER_AGENT, 0, peer)
+        version_handshake(&mut r, &mut w, USER_AGENT, 0, peer, 0x409)
             .await
             .expect("the handshake did not complete");
         let Some(NetworkMessage::Version(sent)) = w.0.first() else {
@@ -2914,6 +2934,7 @@ mod tests {
             sent.receiver.socket_addr().unwrap(),
             peer.socket_addr().unwrap()
         );
+        assert_eq!(sent.receiver.services.to_u64(), 0x409);
     }
 
     /// What the observer offers an ordinary peer, in the order it offers it.
@@ -3011,7 +3032,7 @@ mod tests {
             magic: Magic::REGTEST,
             writer,
         };
-        version_handshake(&mut r, &mut w, USER_AGENT, 0, UNADDRESSED)
+        version_handshake(&mut r, &mut w, USER_AGENT, 0, UNADDRESSED, 0)
             .await
             .expect("v1 handshake failed");
     }
@@ -3042,7 +3063,7 @@ mod tests {
         let (pr, pw) = proto.into_split();
         let mut r = TransportV2Reader::new(pr);
         let mut w = TransportV2Writer { writer: pw };
-        version_handshake(&mut r, &mut w, USER_AGENT, 0, UNADDRESSED)
+        version_handshake(&mut r, &mut w, USER_AGENT, 0, UNADDRESSED, 0)
             .await
             .expect("v2 version handshake failed");
     }
